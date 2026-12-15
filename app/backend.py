@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 NETWORK_IMPORT_ERRORS = {}
 
@@ -47,7 +47,7 @@ except Exception:  # pragma: no cover
     NETWORK_IMPORT_ERRORS["airplay"] = traceback.format_exc()
 
 APP_NAME = "Video Caster"
-APP_VERSION = "0.3.10"  # the one place for the version: build-installer.ps1 reads it from here
+APP_VERSION = "0.4.0"  # the one place for the version: build-installer.ps1 reads it from here
 APP_DIR = Path(__file__).resolve().parent
 # A one-file executable extracts its code into a temporary directory. Keep user
 # data outside that directory so upgrades and closing the app cannot erase it.
@@ -298,12 +298,114 @@ def have_ffmpeg():
     return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
+# --------------------------------------------------------------------------- links (videos on the web)
+
+PLAYLIST_EXTS = {".m3u", ".m3u8"}
+LINK_AGENT = f"VideoCaster/{APP_VERSION}"  # how the app introduces itself to a link's server
+# a link's name, from the playlist file it came in (the app keeps these in its state and fills this)
+LINK_TITLES: dict[str, str] = {}
+
+
+def is_link(path):
+    """A video on the web (http/https) rather than a file on this PC."""
+    return isinstance(path, str) and path[:8].lower().startswith(("http://", "https://"))
+
+
+def link_input_args(path):
+    """ffmpeg/ffprobe input options for a link: keep going through short network hiccups, and
+    give up after 30 s without data rather than hang."""
+    if not is_link(path):
+        return []
+    return ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "10", "-rw_timeout", "30000000"]
+
+
+def media_ext(path):
+    """'.mkv' for a file or a link (a link's extension comes from its path, without '?...')."""
+    return Path(urlsplit(path).path if is_link(path) else path).suffix.lower()
+
+
+def display_name(path):
+    """What to call a video: a file's name; a link's name from its playlist file, else from the link
+    itself ('Video from 127.0.0.1' when the link has no readable name, as Stremio's don't)."""
+    if not path:
+        return ""
+    if not is_link(path):
+        return Path(path).name
+    title = LINK_TITLES.get(path)
+    if title:
+        return title
+    parts = urlsplit(path)
+    last = unquote(parts.path.rstrip("/").rsplit("/", 1)[-1]).strip()
+    generic = Path(last).stem.lower() in ("index", "master", "playlist", "manifest", "stream", "video", "media")
+    if re.search(r"[A-Za-z]", last) and not re.fullmatch(r"[0-9a-fA-F]{24,}", last) and not generic:
+        return last
+    return f"Video from {parts.hostname or 'the web'}"
+
+
+def display_stem(path):
+    """display_name without the video's extension ('Off.Campus.S01E03.1080p' for a file)."""
+    if not is_link(path):
+        return Path(path).stem
+    name = display_name(path)
+    ext = Path(name).suffix.lower()
+    return name[:-len(ext)] if ext in VIDEO_EXTS | PLAYLIST_EXTS else name
+
+
+def link_folder(url):
+    """The app's own folder for a link (its downloaded subtitles): a link has no folder of its own."""
+    return DATA_DIR / "links" / hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _sub_anchor(path):
+    """Where a video's subtitle files are: next to a file; in the link's own folder for a link."""
+    return link_folder(path) / "video.link" if is_link(path) else Path(path)
+
+
+_EXTINF = re.compile(r'#EXTINF:(?:[^,"]|"[^"]*")*,(.*)$')
+
+
+def read_playlist(path):
+    """The videos in an M3U playlist file - what Stremio and other apps hand to 'another player':
+    [(link or file, title or None)]. None when the file is a stream itself (an HLS playlist of
+    pieces), not a list of videos."""
+    try:
+        text = read_text_file(path)
+    except OSError:
+        return []
+    if re.search(r"(?m)^\s*#EXT-X-(TARGETDURATION|STREAM-INF|MEDIA-SEQUENCE|MAP)", text):
+        return None
+    base = Path(path).parent
+    out, title = [], None
+    for line in text.splitlines():
+        line = line.strip().lstrip("﻿")
+        if not line:
+            continue
+        if line.startswith("#"):
+            m = _EXTINF.match(line)
+            if m:
+                title = m.group(1).strip() or None
+            continue
+        if is_link(line):
+            out.append((line, title))
+        else:
+            if line.lower().startswith("file:"):
+                line = urllib.request.url2pathname(urlsplit(line).path)
+            p = Path(line) if Path(line).is_absolute() else base / line
+            if p.suffix.lower() in VIDEO_EXTS and p.is_file():
+                out.append((str(p), title))
+        title = None
+    return out
+
+
 _probe_cache: dict[str, dict | None] = {}
 _probe_lock = threading.Lock()
 
 
 def probe(path):
-    """ffprobe's streams and format for `path` (cached), or None."""
+    """ffprobe's streams and format for `path` - a file or a link - (cached), or None. A link
+    that couldn't be read is tried again next time (the network, or Stremio not running)."""
+    link = is_link(path)
     key = f"{path}|{_mtime(path)}"
     with _probe_lock:
         if key in _probe_cache:
@@ -311,15 +413,17 @@ def probe(path):
     info = None
     if shutil.which("ffprobe"):
         try:
-            r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+            r = subprocess.run(["ffprobe", "-v", "error", *link_input_args(path), "-show_streams", "-show_format",
+                                "-of", "json", path],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=30, creationflags=NO_WINDOW)
+                               timeout=60 if link else 30, creationflags=NO_WINDOW)
             if r.returncode == 0:
                 info = json.loads(r.stdout or "{}")
         except Exception:
             info = None
-    with _probe_lock:
-        _probe_cache[key] = info
+    if info is not None or not link:
+        with _probe_lock:
+            _probe_cache[key] = info
     return info
 
 
@@ -439,8 +543,8 @@ def _sub_name_parts(tokens):
 
 def external_subtitles(path):
     """[(file, label, language)] for subtitle files that belong to `path`: same name start,
-    next to it or in a Subs/Subtitles folder."""
-    p = Path(path)
+    next to it or in a Subs/Subtitles folder (for a link: in the app's folder for that link)."""
+    p = _sub_anchor(path)
     stem = p.stem.lower()
     found = []
     for folder, prefix in ((p.parent, ""), (p.parent / "Subs", "Subs: "), (p.parent / "Subtitles", "Subtitles: ")):
@@ -480,6 +584,11 @@ def subtitle_choices(path, info):
     choices = [("none", "None")]
     choices += [(f"ext:{p}", label) for p, label, _ in external_subtitles(path)]
     emb = [(f"emb:{i}", _emb_label(s)) for i, s in enumerate(subtitle_streams(info))]
+    if is_link(path):  # a link's own text subtitles: the whole video has to come over first
+        live = not duration_of(info)
+        emb = [(k, lb + (" (downloads the video first)" if s.get("codec_name") in TEXT_SUB_CODECS else ""))
+               for (k, lb), s in zip(emb, subtitle_streams(info))
+               if not (live and s.get("codec_name") in TEXT_SUB_CODECS)]
     labels = _dedupe([lb for _, lb in emb])
     choices += sorted(((k, lb) for (k, _), lb in zip(emb, labels)), key=lambda kl: kl[1].lower())
     return choices
@@ -537,6 +646,8 @@ def _auto_subtitle(path, info, pref):
         for i, s in enumerate(subtitle_streams(info)):
             if lang_name(_lang(s)) != lang:
                 continue
+            if is_link(path) and s.get("codec_name") in TEXT_SUB_CODECS:
+                continue  # a link's own text subtitles need the whole video first: only when picked by hand
             title = ((s.get("tags") or {}).get("title") or "").lower()
             disp = s.get("disposition") or {}
             score = (title == variant, s.get("codec_name") in TEXT_SUB_CODECS, not disp.get("forced"),
@@ -636,9 +747,12 @@ _sub_locks: dict[str, threading.Lock] = {}
 _sub_locks_guard = threading.Lock()
 
 
-def prefetch_subtitles(path, info=None):
+def prefetch_subtitles(path, info=None, needed=False):
     """Pull every text subtitle out of the video in one pass (ffmpeg reads the file once),
-    so switching subtitles later is instant. Safe to call from several threads."""
+    so switching subtitles later is instant. Safe to call from several threads. For a link only
+    when `needed` (its subtitle was chosen): that downloads the whole video."""
+    if is_link(path) and not needed:
+        return
     info = info or probe(path)
     subs = subtitle_streams(info)
     todo = [i for i, s in enumerate(subs) if s.get("codec_name") in TEXT_SUB_CODECS and not _emb_cache(path, i).exists()]
@@ -651,7 +765,7 @@ def prefetch_subtitles(path, info=None):
         if not todo:
             return
         CACHE_DIR.mkdir(exist_ok=True)
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", path]
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *link_input_args(path), "-i", path]
         tmps = []
         for i in todo:
             tmp = _emb_cache(path, i).with_suffix(".tmp.srt")
@@ -670,7 +784,7 @@ def subtitle_cues(path, sub, encoding="auto"):
     if sub["kind"] == "emb" and sub["text"]:
         out = _emb_cache(path, sub["index"])
         if not out.exists():
-            prefetch_subtitles(path)
+            prefetch_subtitles(path, needed=True)
         if not out.exists():
             raise RuntimeError("Couldn't read the subtitles from the video.")
         return parse_cues(out.read_text(encoding="utf-8", errors="replace"))
@@ -681,6 +795,8 @@ def detect_credits(path, info=None, min_duration=300):
     """Seconds where the end credits begin, or None. Looks at the last minutes (keyframes only,
     under a second): credits are light text on a dark picture, so it finds the earliest point
     from which the picture stays dark to the end."""
+    if is_link(path):  # reading minutes of a video over the network before it plays: not worth it
+        return None
     info = info or probe(path)
     dur = duration_of(info)
     v = video_stream(info)
@@ -726,7 +842,9 @@ def _words(s):
 def next_episode(path, step=1):
     """The next episode of a series in the same folder (S01E09 -> S01E10, or the next
     season's first), preferring the same release as `path`; None if there isn't one.
-    step=-1: the previous episode instead."""
+    step=-1: the previous episode instead. A link has no folder: None."""
+    if is_link(path):
+        return None
     p = Path(path)
     m = _EPISODE.search(p.stem)
     if not m:
@@ -885,7 +1003,9 @@ def os_language_for(pref):
 
 def movie_hash(path):
     """OpenSubtitles' fingerprint of a video file: its size plus the 64-bit sums of the first
-    and last 64 KB, as 16 hex digits; None for files under 128 KB."""
+    and last 64 KB, as 16 hex digits; None for files under 128 KB (and for links)."""
+    if is_link(path):
+        return None
     try:
         size = os.path.getsize(path)
         if size < 131072:
@@ -902,8 +1022,9 @@ def movie_hash(path):
 
 def video_query(path):
     """What a file is, from its name: {'query': 'off campus', 'season_number': 1, 'episode_number': 3}
-    for an episode, {'query': 'masterplan', 'year': 2026} for a film."""
-    stem = Path(path).stem
+    for an episode, {'query': 'masterplan', 'year': 2026} for a film. A link goes by its name
+    (from its playlist file)."""
+    stem = display_stem(path)
     m = _EPISODE.search(stem)
     if m:
         return {"query": _words(stem[:m.start()]), "season_number": int(m.group(1)), "episode_number": int(m.group(2))}
@@ -1043,9 +1164,10 @@ class OpenSubtitles:
 
 
 def save_online_subtitle(video, language, data):
-    """Save downloaded subtitles as '<video name>.<language>.online.srt' next to the video, so
-    the app finds them by itself next time (the same file again is not saved twice)."""
-    p = Path(video)
+    """Save downloaded subtitles as '<video name>.<language>.online.srt' next to the video (a link's:
+    in the app's folder for it), so the app finds them by itself next time (the same file again
+    is not saved twice)."""
+    p = _sub_anchor(video)
     code = re.sub(r"[^a-z0-9-]", "", (language or "xx").lower()) or "xx"
     for folder in (p.parent, CACHE_DIR / "subs"):
         try:
@@ -1195,7 +1317,7 @@ class StremioSubtitles:
             extra = "/" + urlencode({"videoHash": h, "videoSize": os.path.getsize(path), "filename": Path(path).name},
                                     quote_via=quote)
         data = _get_json(f"{STREMIO_SUBS}/subtitles/{kind}/{vid}{extra}.json", "Stremio's subtitle service")
-        group = _release_group(Path(path).name)
+        group = _release_group(display_name(path))
         out = []
         for s in data.get("subtitles") or []:
             name = stremio_language(s.get("lang"))
@@ -1245,7 +1367,7 @@ def find_subtitles(path, language, os_client=None):
     if os_client is not None:
         try:
             seen = {(s["release"].lower(), s["language"]) for s in results}
-            group = _release_group(Path(path).name)
+            group = _release_group(display_name(path))
             for s in os_client.search(path, OS_LANGS[language]):
                 s.update(source="opensubtitles", language=OS_LANGS[language], language_name=language, variant="",
                          same_release=bool(group) and group in s["release"].lower())
@@ -1284,6 +1406,23 @@ def intro_cues(start, secs=INTRO_SECS):
 
 # --------------------------------------------------------------------------- planning
 
+def link_container(path, info):
+    """A link's kind of file, as an extension: from what ffprobe found in it (Stremio's links have
+    no extension), else from the link. '.m3u8' for a stream of pieces (HLS/DASH): the TV gets
+    those through the app, never as they are."""
+    names = set((((info or {}).get("format") or {}).get("format_name") or "").split(","))
+    if names & {"hls", "dash"}:
+        return ".m3u8"
+    ext = media_ext(path)
+    if "mp4" in names and "matroska" not in names:  # mov,mp4,m4a,3gp,3g2,mj2
+        return ext if ext in {".mp4", ".m4v", ".mov"} else ".mp4"
+    if "matroska" in names:  # matroska,webm: a .webm link stays one (the TV plays those)
+        return ".webm" if ext == ".webm" else ".mkv"
+    if "mpegts" in names:
+        return ext or ".ts"
+    return ext
+
+
 def describe_video(v):
     codec = {"hevc": "H.265", "h264": "H.264", "mpeg4": "MPEG-4", "mpeg2video": "MPEG-2", "av1": "AV1",
              "vc1": "VC-1", "wmv3": "WMV"}.get(v.get("codec_name"), (v.get("codec_name") or "?").upper())
@@ -1304,7 +1443,7 @@ def plan_stream(path, info, fs, gs, encoder="libx264"):
     audios = audio_streams(info)
     a_idx = max(0, min(int(fs["audio_track"]), len(audios) - 1)) if audios else 0
     audio = audios[a_idx] if audios else None
-    ext = Path(path).suffix.lower()
+    ext = link_container(path, info) if is_link(path) else media_ext(path)
     sub = resolve_subtitle(path, info, fs, gs)
 
     reasons = []
@@ -1362,6 +1501,7 @@ def plan_stream(path, info, fs, gs, encoder="libx264"):
 
     plan = {
         "mode": mode,
+        "container": ext,
         "audio_index": a_idx,
         "audio_copy": audio_copy,
         "audio_out": audio_out,
@@ -1377,14 +1517,18 @@ def plan_stream(path, info, fs, gs, encoder="libx264"):
         "burn": burn,
         "sub_font": (gs.get("sub_font"), gs.get("sub_font_style")) if burn else None,  # burned in: part of the picture
         "duration": duration_of(info),
+        "audio_codec": a_codec,
     }
     if mode == "direct":
         plan["headline"] = "Video conversion is not required"
-        plan["detail"] = "The file is streamed as it is - best quality and lowest CPU load."
+        plan["detail"] = ("The video goes from the link through this PC to the TV as it is - best quality and "
+                          "lowest CPU load." if is_link(path) else
+                          "The file is streamed as it is - best quality and lowest CPU load.")
     elif mode == "remux":
         what = []
         if ext not in DIRECT_CONTAINERS:
-            what.append(f"the {ext[1:].upper()} container")
+            what.append("the HLS stream" if ext == ".m3u8" else f"the {ext[1:].upper()} container" if ext
+                        else "the container")
         if not audio_as_is or a_idx:
             what.append("the audio" + (" (mixed down to stereo)" if downmix else ""))
         plan["headline"] = "Video conversion is not required"
@@ -1478,7 +1622,7 @@ def ffmpeg_command(entry, to_file=None, hls=None):
         cmd += ["-hwaccel", "auto"]
     if seek > 0:
         cmd += ["-ss", f"{seek:.6f}"]
-    cmd += ["-i", entry["path"]]
+    cmd += [*link_input_args(entry["path"]), "-i", entry["path"]]
     if transcode:
         enc = plan["encoder"]
         chain = []
@@ -1532,6 +1676,8 @@ def ffmpeg_command(entry, to_file=None, hls=None):
     # copied audio starts at the keyframe before -ss; that only lines up with copied video
     if plan["audio_copy"] and (not transcode or start <= 0):
         cmd += ["-c:a", "copy"]
+        if plan.get("audio_codec") == "aac":  # AAC from MPEG-TS (live streams, .ts) has ADTS headers MP4 can't
+            cmd += ["-bsf:a", "aac_adtstoasc"]  # take; AAC that's already MP4-style passes unchanged
     else:
         if plan["afilters"]:
             cmd += ["-af", ",".join(plan["afilters"])]
@@ -1790,7 +1936,7 @@ class HlsVideo:
         self.switches.append((time.time(), k, i))
         lv = self.levels[i]
         log(f"quality: TV {'starts on' if prev is None else 'switches to'} {lv['width']}x{lv['height']} "
-            f"(level {i}) at {k * HLS_SEG:.0f}s of {Path(self.path).name}")
+            f"(level {i}) at {k * HLS_SEG:.0f}s of {display_name(self.path)}")
 
     def master(self):
         lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"]
@@ -1947,7 +2093,7 @@ class Preparer:
             except OSError:
                 return key
             self.proc, self.key, self.progress = proc, key, 0.0
-        log(f"prepare start {Path(path).name} ({plan['mode']})")
+        log(f"prepare start {display_name(path)} ({plan['mode']})")
         duration = float(plan.get("duration") or 0)
 
         def watch():
@@ -1966,12 +2112,12 @@ class Preparer:
                 tmp.replace(final)
                 self.progress = 1.0
                 _trim_prepared()
-                log(f"prepare done {Path(path).name}")
+                log(f"prepare done {display_name(path)}")
                 if on_done:
                     on_done(key)
             else:
                 tmp.unlink(missing_ok=True)
-                log(f"prepare stopped {Path(path).name} (exit {proc.returncode})")
+                log(f"prepare stopped {display_name(path)} (exit {proc.returncode})")
 
         threading.Thread(target=watch, daemon=True).start()
         return key
@@ -2002,8 +2148,9 @@ def _trim_prepared():
 
 
 def grab_frame(path, t, width=320):
-    """PNG bytes of the frame at `t` seconds, or None."""
-    if not shutil.which("ffmpeg"):
+    """PNG bytes of the frame at `t` seconds, or None. None for a link: no network for pictures
+    (a Stremio link would make it fetch from that point of the torrent first)."""
+    if is_link(path) or not shutil.which("ffmpeg"):
         return None
     try:
         r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}",
@@ -3298,8 +3445,62 @@ class MediaHandler(BaseHTTPRequestHandler):
             self._serve_screen(entry, head)
         elif entry["kind"] == "hls":
             self._serve_hls(entry, head)
+        elif entry["kind"] == "link":
+            self._serve_link(entry, head)
         else:
             self._serve_file(entry["path"], entry.get("mime"), head, entry)
+
+    def _serve_link(self, entry, head):
+        """A link the TV can play as it is, passed on through this PC with the TV's byte ranges:
+        the TV can seek, and it gets links only this PC can reach (Stremio's is on 127.0.0.1)."""
+        url = entry["path"]
+        headers = {"User-Agent": LINK_AGENT, "Accept": "*/*"}
+        if self.headers.get("Range"):
+            headers["Range"] = self.headers["Range"]
+        try:  # always GET (some servers refuse HEAD); for a HEAD only the headers are passed on
+            resp = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30,
+                                          context=https_context() if url.lower().startswith("https:") else None)
+        except urllib.error.HTTPError as e:  # e.g. 416, a range past the end: the TV gets the same answer
+            self.send_response(e.code)
+            if e.headers.get("Content-Range"):
+                self.send_header("Content-Range", e.headers["Content-Range"])
+            self.send_header("Content-Length", "0")
+            self._cors()
+            self.end_headers()
+            return
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            log(f"link: couldn't reach it for the TV ({getattr(e, 'reason', e)})")
+            self.send_error(502)
+            return
+        with resp:
+            self.send_response(resp.status)
+            ctype = resp.headers.get("Content-Type") or ""
+            self.send_header("Content-Type", ctype if ctype.startswith(("video/", "audio/")) else
+                             entry.get("mime") or "video/mp4")
+            for h in ("Content-Length", "Content-Range", "Last-Modified", "ETag"):
+                if resp.headers.get(h):
+                    self.send_header(h, resp.headers[h])
+            if resp.status == 206 or (resp.headers.get("Accept-Ranges") or "").lower() == "bytes":
+                self.send_header("Accept-Ranges", "bytes")
+            if not resp.headers.get("Content-Length"):  # no length given: the end is the connection closing
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self._cors()
+            self.end_headers()
+            if head:
+                return
+            try:
+                while True:
+                    chunk = resp.read(1 << 18)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    now = time.time()  # for the speed test
+                    entry.setdefault("first", now)
+                    entry["last"] = now
+                    entry["sent"] = entry.get("sent", 0) + len(chunk)
+            except OSError:  # the TV hung up (a jump: it asks for another range) or the link stopped
+                self.close_connection = True
 
     def _serve_hls(self, entry, head):
         video = entry["job"]
@@ -3509,7 +3710,7 @@ class MediaServer:
         parts = url_path.split("?", 1)[0].strip("/").split("/")
         if len(parts) >= 2 and parts[0] == "m":
             entry = self.tokens.get(parts[1])
-            if entry and (entry["kind"] == "screen" or os.path.isfile(entry["path"])):
+            if entry and (entry["kind"] == "screen" or is_link(entry["path"]) or os.path.isfile(entry["path"])):
                 return entry
         return None
 
@@ -3576,10 +3777,16 @@ def prepare_stream(server, path, info, fs, gs, start=0.0, encoder="libx264"):
                 os.utime(prepared)  # recently used: kept longest
             except OSError:
                 pass
-    # adaptive HLS for anything converted - and for everything once the connection proved weak
-    use_hls = gs.get("hls", True) and not prepared and (plan["mode"] != "direct" or gs.get("force_hls"))
+    # adaptive HLS for anything converted - and for everything once the connection proved weak.
+    # Not for a link without a length (a live stream): HLS pieces need to know where the video ends.
+    link = is_link(path)
+    live_link = link and not plan.get("duration")
+    use_hls = gs.get("hls", True) and not prepared and not live_link and (
+        plan["mode"] != "direct" or gs.get("force_hls"))
+    if live_link and plan["mode"] == "direct":
+        plan["mode"] = "remux"  # a live stream reaches the TV through ffmpeg: it has no length to pass on
     offset = 0.0 if (plan["mode"] == "direct" or prepared or use_hls) else float(start)
-    out = {"plan": plan, "offset": offset, "title": Path(path).name, "sub_url": None, "burn_file": None,
+    out = {"plan": plan, "offset": offset, "title": display_name(path), "sub_url": None, "burn_file": None,
            "burn_style": None, "fs": fs, "prepared": bool(prepared), "hls": use_hls}
 
     sub = plan["sub"]
@@ -3622,12 +3829,16 @@ def prepare_stream(server, path, info, fs, gs, start=0.0, encoder="libx264"):
         out["burn_file"], out["burn_style"] = entry_extra["burn_file"], entry_extra["burn_style"]
 
     if prepared:
-        out["url"] = server.register(str(prepared), "media", name=Path(path).stem + ".mp4", mime="video/mp4")
+        out["url"] = server.register(str(prepared), "media", name=display_stem(path) + ".mp4", mime="video/mp4")
         out["mime"] = "video/mp4"
         out["live"] = False
     elif plan["mode"] == "direct" and not use_hls:
-        plan["mime"] = mimetypes.guess_type(path)[0] or "video/mp4"
-        out["url"] = server.register(path, "media", mime=plan["mime"])
+        if link:  # passed on through this PC: the TV may not reach the link itself (Stremio's is on this PC)
+            plan["mime"] = mimetypes.guess_type("video" + plan["container"])[0] or "video/mp4"
+            out["url"] = server.register(path, "link", name="video" + plan["container"], mime=plan["mime"])
+        else:
+            plan["mime"] = mimetypes.guess_type(path)[0] or "video/mp4"
+            out["url"] = server.register(path, "media", mime=plan["mime"])
         out["mime"] = plan["mime"]
         out["live"] = False
     elif use_hls:  # 4-second pieces made on request, at several qualities: skippable and adaptive
@@ -3641,7 +3852,7 @@ def prepare_stream(server, path, info, fs, gs, start=0.0, encoder="libx264"):
         out["mime"] = "application/x-mpegurl"
         out["live"] = False
     else:
-        out["url"] = server.register(path, "transcode", name=Path(path).stem + ".mp4",
+        out["url"] = server.register(path, "transcode", name=display_stem(path) + ".mp4",
                                      plan=plan, start=offset, **entry_extra)
         out["mime"] = "video/mp4"
         out["live"] = True
@@ -3650,8 +3861,22 @@ def prepare_stream(server, path, info, fs, gs, start=0.0, encoder="libx264"):
         out["stats"] = server.tokens[out["token"]]
         src = prepared or (path if plan["mode"] == "direct" else None)
         dur = plan.get("duration") or 0
-        out["kbps"] = (os.path.getsize(src) * 8 / dur / 1000) if src and dur else (_bitrate(plan["target_h"]) + 200)
+        size = _size_of(src, info) if src else 0
+        out["kbps"] = (size * 8 / dur / 1000) if size and dur else (_bitrate(plan["target_h"]) + 200)
     return out
+
+
+def _size_of(src, info):
+    """Bytes of a file, or of a link (as ffprobe saw it); 0 if unknown."""
+    if is_link(src):
+        try:
+            return int(((info or {}).get("format") or {}).get("size") or 0)
+        except ValueError:
+            return 0
+    try:
+        return os.path.getsize(src)
+    except OSError:
+        return 0
 
 
 # --------------------------------------------------------------------------- devices

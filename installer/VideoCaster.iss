@@ -58,6 +58,15 @@ Source: "..\third_party\VirtualDisplayDriver\LICENSE"; DestDir: "{app}\licenses"
 Name: "{group}\Video Caster"; Filename: "{app}\VideoCaster.exe"; IconFilename: "{app}\VideoCaster.ico"; AppUserModelID: "VideoCaster.App"
 Name: "{autodesktop}\Video Caster"; Filename: "{app}\VideoCaster.exe"; IconFilename: "{app}\VideoCaster.ico"; AppUserModelID: "VideoCaster.App"; Tasks: desktopicon
 
+[Registry]
+; 'Open with > Video Caster' for playlist files (.m3u, .m3u8): Stremio's 'M3U Playlist' external player
+; hands its stream over in one. Windows lets only the user make it the default (Open with > Always).
+Root: HKA; Subkey: "Software\Classes\VideoCaster.Playlist"; ValueType: string; ValueName: ""; ValueData: "Video playlist"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\VideoCaster.Playlist\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\VideoCaster.ico"
+Root: HKA; Subkey: "Software\Classes\VideoCaster.Playlist\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\VideoCaster.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.m3u\OpenWithProgids"; ValueType: string; ValueName: "VideoCaster.Playlist"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.m3u8\OpenWithProgids"; ValueType: string; ValueName: "VideoCaster.Playlist"; ValueData: ""; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Video Caster - Private TCP"" program=""{app}\VideoCaster.exe"""; Flags: runhidden; Check: IsAdminInstallMode
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Video Caster - Private UDP"" program=""{app}\VideoCaster.exe"""; Flags: runhidden; Check: IsAdminInstallMode

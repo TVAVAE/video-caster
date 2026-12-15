@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -282,8 +283,18 @@ def _upnext_card(title, frame_png=None):
 
 def collect_videos(paths):
     """Video files in `paths`, folders searched recursively, in name order."""
-    out = []
+    return collect_items(paths)[0]
+
+
+def collect_items(paths):
+    """What `paths` add to a playlist: video files (folders searched recursively, in name order),
+    links, and what M3U playlist files hold (Stremio's 'play in another player' hands one over).
+    Returns (items, {link: name from its playlist file})."""
+    out, titles = [], {}
     for p in paths:
+        if be.is_link(p):
+            out.append(p.strip())
+            continue
         p = Path(p)
         if p.is_dir():
             for root, dirs, files in os.walk(p):
@@ -291,9 +302,34 @@ def collect_videos(paths):
                 for f in sorted(files, key=str.lower):
                     if Path(f).suffix.lower() in be.VIDEO_EXTS:
                         out.append(str(Path(root) / f))
+        elif p.suffix.lower() in be.PLAYLIST_EXTS and p.is_file():
+            for item, title in be.read_playlist(str(p)) or []:
+                out.append(item)
+                if title and be.is_link(item):
+                    titles[item] = title
         elif p.suffix.lower() in be.VIDEO_EXTS and p.is_file():
             out.append(str(p))
-    return out
+    return out, titles
+
+
+def links_in_text(text):
+    """The http(s) links in pasted or dropped text, one per line or separated by spaces."""
+    return [w for w in re.split(r"\s+", text or "") if be.is_link(w)]
+
+
+def dropped_paths(mime):
+    """Files and links from a drop or the clipboard: files from Explorer, links dragged from a
+    browser (or copied as text)."""
+    out = []
+    if mime.hasUrls():
+        for u in mime.urls():
+            if u.isLocalFile():
+                out.append(os.path.normpath(u.toLocalFile()))
+            elif u.scheme().lower() in ("http", "https"):
+                out.append(u.toString())
+    if not out and mime.hasText():
+        out = links_in_text(mime.text())
+    return list(dict.fromkeys(out))
 
 
 # --------------------------------------------------------------------------- state
@@ -308,8 +344,11 @@ def load_state(path):
     if not st["playlists"]:
         st["playlists"] = [{"name": "Playlist", "items": []}]
     for key, default in (("current_playlist", 0), ("resume", {}), ("durations", {}), ("file_settings", {}),
-                         ("global", {}), ("known_devices", []), ("device_id", None), ("playlist_visible", True)):
+                         ("global", {}), ("known_devices", []), ("device_id", None), ("playlist_visible", True),
+                         ("link_titles", {})):
         st.setdefault(key, default)
+    be.LINK_TITLES.clear()  # links' names from the playlist files they came in
+    be.LINK_TITLES.update(st["link_titles"])
     st["current_playlist"] = max(0, min(st["current_playlist"], len(st["playlists"]) - 1))
     if not st.get("hls_failed_v3"):
         # older versions also gave up HLS when a weak connection made it stall, or when a heavy
@@ -457,7 +496,7 @@ class PlaylistDelegate(QStyledItemDelegate):
             p.setPen(QColor("#9a9aa2"))
             line = QRectF(full.left() + 44, r.bottom() + 1, full.width() - 54, self.ROW)
             p.drawText(line, Qt.AlignVCenter | Qt.AlignLeft, QFontMetrics(f).elidedText(
-                f"Possible Next: {Path(self.win.next_suggestion).name}", Qt.ElideRight, int(line.width())))
+                f"Possible Next: {be.display_name(self.win.next_suggestion)}", Qt.ElideRight, int(line.width())))
         if selected:
             p.fillRect(r, ACCENT)
         fg = QColor("#ffffff") if selected else QColor("#2a2a30")
@@ -483,7 +522,7 @@ class PlaylistDelegate(QStyledItemDelegate):
         dur_w = fm.horizontalAdvance(dur_txt) + 14 if dur_txt else 8
         name_rect = QRectF(r.left() + 44, r.top(), r.width() - 44 - dur_w, r.height())
         p.drawText(name_rect, Qt.AlignVCenter | Qt.AlignLeft,
-                   fm.elidedText(Path(path).name, Qt.ElideRight, int(name_rect.width())))
+                   fm.elidedText(be.display_name(path), Qt.ElideRight, int(name_rect.width())))
         if dur_txt:
             p.drawText(QRectF(r.right() - dur_w, r.top(), dur_w - 10, r.height()), Qt.AlignVCenter | Qt.AlignRight, dur_txt)
         p.restore()
@@ -521,7 +560,7 @@ class PlaylistView(QListWidget):
         self.setStyleSheet(f"QListWidget {{ background: {LIST_BG}; outline: 0; }}")
 
     def _external(self, e):
-        return e.source() is None and e.mimeData().hasUrls()
+        return e.source() is None and bool(dropped_paths(e.mimeData()))
 
     def dragEnterEvent(self, e):
         if self._external(e):
@@ -550,9 +589,9 @@ class PlaylistView(QListWidget):
             e.accept()
             self.moveRequested.emit(rows, target)
             return
-        if e.mimeData().hasUrls():
-            paths = [os.path.normpath(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
-            subs = [p for p in paths if Path(p).suffix.lower() in be.SUB_EXTS]
+        if e.mimeData().hasUrls() or e.mimeData().hasText():
+            paths = dropped_paths(e.mimeData())
+            subs = [p for p in paths if not be.is_link(p) and Path(p).suffix.lower() in be.SUB_EXTS]
             idx = self.indexAt(e.position().toPoint())
             if subs and idx.isValid():
                 self.subtitleDropped.emit(subs[0], idx.row())
@@ -606,7 +645,8 @@ class EmptyState(QWidget):
             c.setMinimumWidth(96)
             row.addWidget(c)
         lay.addLayout(row)
-        hint = QLabel("Drop videos and folders anywhere here. Right-click for more.")
+        hint = QLabel("Drop videos and folders anywhere here, or paste a video link (Ctrl+V). "
+                      "Right-click for more.")
         hint.setStyleSheet("font-size: 11px; color: #85858d; background: transparent;")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -1320,7 +1360,7 @@ class SettingsPanel(QFrame):
             gs = self.win.state["global"]
             info = be.probe(path) if path else None
             self.title.setText(QFontMetrics(self.title.font()).elidedText(
-                Path(path).name if path else "No video selected", Qt.ElideMiddle, 500))
+                be.display_name(path) if path else "No video selected", Qt.ElideMiddle, 500))
             self.audio.clear()
             for i, text in enumerate(be.audio_track_labels(info)):
                 self.audio.addItem(text, i)
@@ -1415,7 +1455,8 @@ class SettingsPanel(QFrame):
         if key == "__load__":
             path = self.path
             self.hide()  # the file dialog would close this popup anyway
-            f, _filter = QFileDialog.getOpenFileName(self.win, "Load subtitles", str(Path(path).parent),
+            f, _filter = QFileDialog.getOpenFileName(self.win, "Load subtitles",
+                                                     "" if be.is_link(path) else str(Path(path).parent),
                                                      "Subtitles (*.srt *.vtt)")
             if f:
                 self.win.set_file_setting(path, "subtitle", f"ext:{os.path.normpath(f)}")
@@ -1475,8 +1516,9 @@ class SubtitleSearchDialog(QDialog):
         self.setWindowTitle("Find subtitles online")
         self.setMinimumSize(620, 420)
         lay = QVBoxLayout(self)
+        by = "this video's name" if be.is_link(path) else "this file's fingerprint and name"
         head = QLabel(f"<b>{MainWindow._short_title(path)}</b><br><span style='color:#666'>Searches "
-                      "OpenSubtitles by this file's fingerprint and name - no account needed.</span>")
+                      f"OpenSubtitles by {by} - no account needed.</span>")
         head.setTextFormat(Qt.RichText)
         lay.addWidget(head)
 
@@ -1656,7 +1698,7 @@ class SubtitleSearchDialog(QDialog):
         if err:
             self._busy(False, err)
             return
-        be.log(f"subtitles downloaded for {Path(self.path).name}: {Path(f).name}"
+        be.log(f"subtitles downloaded for {be.display_name(self.path)}: {Path(f).name}"
                + (f" ({remaining} downloads left today)" if remaining is not None else ""))
         self.win.use_online_subtitle(self.path, f, remaining)
         self.accept()
@@ -1987,6 +2029,7 @@ class MainWindow(QWidget):
                         ("Return", self._play_selected), ("Enter", self._play_selected)):
             QShortcut(QKeySequence(key), self, activated=fn)
         QShortcut(QKeySequence.Open, self, activated=self.add_files_dialog)
+        QShortcut(QKeySequence.Paste, self, activated=self.paste)
 
     # ----- window chrome
     def showEvent(self, e):
@@ -2111,12 +2154,12 @@ class MainWindow(QWidget):
 
     # ----- drag and drop onto the window
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls():
+        if dropped_paths(e.mimeData()):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        paths = [os.path.normpath(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
-        subs = [p for p in paths if Path(p).suffix.lower() in be.SUB_EXTS]
+        paths = dropped_paths(e.mimeData())
+        subs = [p for p in paths if not be.is_link(p) and Path(p).suffix.lower() in be.SUB_EXTS]
         if subs:
             target = self.now_path or self.selected_path()
             if target:
@@ -2255,9 +2298,19 @@ class MainWindow(QWidget):
         self._probe_durations()
         self.play_path(sug)
 
-    def add_paths(self, paths, row=None):
-        files = [p for p in dict.fromkeys(collect_videos(paths)) if p not in self.playlist]
-        if not files:
+    def add_paths(self, paths, row=None, titles=None):
+        """Add videos, folders, links and M3U playlist files to the playlist (at `row`)."""
+        items, found = collect_items(paths)
+        found.update(titles or {})
+        if found:  # a link's name from its playlist file (or as the second start passed it on)
+            self.state["link_titles"].update(found)
+            be.LINK_TITLES.update(found)
+        files = [p for p in dict.fromkeys(items) if p not in self.playlist]
+        if not files:  # all there already (Stremio handing the same stream again): show where
+            if items:
+                self._fill_list(select=sorted({self.playlist.index(p) for p in items}))
+            if found:
+                self.save()
             return
         row = len(self.playlist) if row is None else max(0, min(row, len(self.playlist)))
         self.playlist[row:row] = files
@@ -2267,9 +2320,40 @@ class MainWindow(QWidget):
 
     def add_files_dialog(self):
         exts = " ".join(f"*{e}" for e in sorted(be.VIDEO_EXTS))
-        files, _ = QFileDialog.getOpenFileNames(self, "Add videos", "", f"Videos ({exts});;All files (*.*)")
+        lists = " ".join(f"*{e}" for e in sorted(be.PLAYLIST_EXTS))
+        files, _ = QFileDialog.getOpenFileNames(self, "Add videos", "", f"Videos ({exts});;Playlists ({lists});;"
+                                                f"All files (*.*)")
         if files:
             self.add_paths(files)
+
+    def paste(self):
+        """Ctrl+V: links copied in a browser (or video files copied in Explorer) join the playlist."""
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QPlainTextEdit)):  # pasting into a text field: not here
+            return
+        paths = dropped_paths(QApplication.clipboard().mimeData())
+        if paths:
+            self.add_paths(paths)
+        else:
+            self.flash("Nothing to add: copy a video link (http...) or video files first", 3)
+
+    def add_link_dialog(self):
+        """'Add a link...': a video on the web, or from Stremio, a media server or a NAS."""
+        found = links_in_text(QApplication.clipboard().text())
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Add a link",
+            "Paste the link of a video (http:// or https://). One per line to add several.\n"
+            "From Stremio: choose M3U Playlist as its external player (in Stremio's player\n"
+            "settings) and open the playlist files it gives you with Video Caster.",
+            "\n".join(found))
+        if not ok:
+            return
+        links = links_in_text(text)
+        if links:
+            self.add_paths(links)
+        elif text.strip():
+            QMessageBox.information(self, APP_NAME, "That isn't a link Video Caster can play: it should start "
+                                                    "with http:// or https://.")
 
     def add_folder_dialog(self):
         d = QFileDialog.getExistingDirectory(self, "Add a folder")
@@ -2321,11 +2405,16 @@ class MainWindow(QWidget):
             m.addAction("Mark as watched", lambda: self._mark(path, True))
             m.addAction("Mark as not watched", lambda: self._mark(path, False))
             m.addAction("Find subtitles online...", lambda: self.search_subtitles(path, False))
-            m.addAction("Show in Explorer", lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
+            if be.is_link(path):
+                m.addAction("Copy link", lambda: QApplication.clipboard().setText(path))
+            else:
+                m.addAction("Show in Explorer",
+                            lambda: subprocess.Popen(["explorer", "/select,", os.path.normpath(path)]))
             m.addAction("Remove from playlist", self.remove_selected)
             m.addSeparator()
         m.addAction("Add videos...", self.add_files_dialog)
         m.addAction("Add a folder...", self.add_folder_dialog)
+        m.addAction("Add a link...", self.add_link_dialog)
         if self.playlist:
             m.addAction("Clear playlist", self._clear_playlist)
         m.exec(self.list.viewport().mapToGlobal(pos))
@@ -2378,7 +2467,7 @@ class MainWindow(QWidget):
 
         def work():
             for p in todo:
-                if os.path.exists(p):
+                if be.is_link(p) or os.path.exists(p):
                     d = be.duration_of(be.probe(p))
                     if d:
                         self.bridge.call.emit(lambda p=p, d=d: self._got_duration(p, d))
@@ -3001,7 +3090,7 @@ class MainWindow(QWidget):
     def play_path(self, path, from_start=False):
         if not path:
             return
-        if not os.path.exists(path):
+        if not be.is_link(path) and not os.path.exists(path):
             QMessageBox.warning(self, APP_NAME, f"This file can't be found:\n{path}")
             return
         dur = self.state["durations"].get(path) or 0
@@ -3108,12 +3197,13 @@ class MainWindow(QWidget):
         self.last_thumb = time.time()
         self.load_time = time.time()
         self.wd_pos, self.wd_time = self.position, time.time()
-        be.log(f"playing {Path(path).name} from {self.position:.0f}s: {stream['plan']['mode']}"
+        be.log(f"playing {be.display_name(path)} from {self.position:.0f}s: {stream['plan']['mode']}"
                f"{' (prepared copy)' if stream.get('prepared') else ''}{' (live)' if stream['live'] else ''}"
                f"{' (HLS)' if stream.get('hls') else ''}")
         self.hls_deadline = time.time() + 30
         plan = stream["plan"]
-        if stream["live"] or (stream.get("hls") and (plan["mode"] == "remux" or plan["audio_copy"])):
+        if (stream["live"] or (stream.get("hls") and (plan["mode"] == "remux" or plan["audio_copy"]))) and (
+                plan.get("duration") or not be.is_link(path)):  # a live link never ends: no copy of it
             # a live stream can't be skipped in; HLS re-encodes (video, and DD+ audio) - make the
             # seekable copy with the original video/audio in the background and switch when ready
             # make a copy the TV can seek in (remote skip, its own progress bar) and switch to it when ready
@@ -3133,7 +3223,7 @@ class MainWindow(QWidget):
             self.prepared_pending = (path, key)  # switch once it plays again
             return
         self.prepared_pending = None
-        be.log(f"switching to the prepared copy of {Path(path).name} at {self.position:.0f}s")
+        be.log(f"switching to the prepared copy of {be.display_name(path)} at {self.position:.0f}s")
         self.flash("Ready - skipping with the TV remote works now", 5)
         self._start(path, self.position, status="Switching to the prepared video...")
 
@@ -3294,8 +3384,8 @@ class MainWindow(QWidget):
 
     def _finished(self):
         """The video played to the end: mark it watched and go on with the next one."""
-        be.log(f"finished {Path(self.now_path).name} at {self.position:.0f}/{self.duration:.0f}s; "
-               f"next: {Path(self.next_suggestion).name if self.next_suggestion else 'playlist / none'}")
+        be.log(f"finished {be.display_name(self.now_path)} at {self.position:.0f}/{self.duration:.0f}s; "
+               f"next: {be.display_name(self.next_suggestion) if self.next_suggestion else 'playlist / none'}")
         self.state["resume"][self.now_path] = self.duration or self.position
         self.save()
         self.play_state = "idle"
@@ -3333,12 +3423,12 @@ class MainWindow(QWidget):
     def _credits_for(self, path, info=None):
         """Find (once, in the background) where this video's end credits begin."""
         credits = self.state.setdefault("credits", {})
-        if path in credits:
+        if path in credits or be.is_link(path):  # a link: not read twice over the network for this
             return
 
         def work():
             c = be.detect_credits(path, info)
-            be.log(f"credits of {Path(path).name}: {be.fmt_time(c) if c else 'not found'}")
+            be.log(f"credits of {be.display_name(path)}: {be.fmt_time(c) if c else 'not found'}")
             self.bridge.call.emit(lambda: credits.__setitem__(path, c or -1))
 
         worker(work)
@@ -3364,7 +3454,7 @@ class MainWindow(QWidget):
         self.upnext_for = self.now_path
         self.upnext_next = nxt
         self.upnext_left = 10
-        be.log(f"credits of {Path(self.now_path).name} at {self.position:.0f}s - up next: {Path(nxt).name}")
+        be.log(f"credits of {be.display_name(self.now_path)} at {self.position:.0f}s - up next: {be.display_name(nxt)}")
         self._upnext_show()
         if not hasattr(self, "upnext_timer"):
             self.upnext_timer = QTimer(self, interval=1000, timeout=self._upnext_tick)
@@ -3373,7 +3463,7 @@ class MainWindow(QWidget):
     @staticmethod
     def _short_title(path):
         """'Off Campus S01E06' for an episode file, else the file name without extension."""
-        name = Path(path).stem
+        name = be.display_stem(path)
         m = be._EPISODE.search(name)
         if m:
             return f"{name[:m.start()].replace('.', ' ').replace('_', ' ').strip()} {m.group(0).upper()}"
@@ -3408,7 +3498,7 @@ class MainWindow(QWidget):
             self.upnext_timer.stop()
         self.upnext_bar.hide()
         if self.now_path and self.now_path == getattr(self, "upnext_for", None):
-            be.log(f"up next: playing {Path(self.upnext_next).name}")
+            be.log(f"up next: playing {be.display_name(self.upnext_next)}")
             self.state["resume"][self.now_path] = self.duration or self.position  # watched
             self.save()
             self._play_next_with_card()
@@ -3455,7 +3545,8 @@ class MainWindow(QWidget):
         """Find (once, in the background) where a series episode's opening titles are - and, from
         the same comparison, those of the other episode (usually the next one)."""
         intros = self.state.setdefault("intros", {})
-        if path in intros or path in self.intro_busy or not be._EPISODE.search(Path(path).stem):
+        if (path in intros or path in self.intro_busy or be.is_link(path)  # a link has no other episodes beside it
+                or not be._EPISODE.search(Path(path).stem)):
             return
         self.intro_busy.add(path)
 
@@ -3463,10 +3554,10 @@ class MainWindow(QWidget):
             r = be.detect_intro(path)
             if r:
                 (s, e), partner, (ps, pe) = r
-                be.log(f"intro of {Path(path).name}: {be.fmt_time(s)}-{be.fmt_time(e)} "
-                       f"(compared with {Path(partner).name}: {be.fmt_time(ps)}-{be.fmt_time(pe)})")
+                be.log(f"intro of {be.display_name(path)}: {be.fmt_time(s)}-{be.fmt_time(e)} "
+                       f"(compared with {be.display_name(partner)}: {be.fmt_time(ps)}-{be.fmt_time(pe)})")
             elif r is False:
-                be.log(f"intro of {Path(path).name}: none (no opening titles shared with another episode)")
+                be.log(f"intro of {be.display_name(path)}: none (no opening titles shared with another episode)")
 
             def done():
                 self.intro_busy.discard(path)
@@ -3494,7 +3585,7 @@ class MainWindow(QWidget):
         self.intro_for = self.now_path
         self.intro_range = (start, end)
         self.intro_left = be.INTRO_SECS
-        be.log(f"intro of {Path(self.now_path).name} at {self.position:.0f}s - skipping to {be.fmt_time(end)}")
+        be.log(f"intro of {be.display_name(self.now_path)} at {self.position:.0f}s - skipping to {be.fmt_time(end)}")
         self._intro_show()
         if not hasattr(self, "intro_timer"):
             self.intro_timer = QTimer(self, interval=1000, timeout=self._intro_tick)
@@ -3526,7 +3617,7 @@ class MainWindow(QWidget):
             self.intro_timer.stop()
         self.intro_bar.hide()
         if self.now_path and self.now_path == self.intro_for and self.position < self.intro_range[1]:
-            be.log(f"intro skipped: {Path(self.now_path).name} to {be.fmt_time(self.intro_range[1])}")
+            be.log(f"intro skipped: {be.display_name(self.now_path)} to {be.fmt_time(self.intro_range[1])}")
             self.seek_to(self.intro_range[1])
             self.flash("Intro skipped", 3)
 
@@ -3713,7 +3804,7 @@ class MainWindow(QWidget):
             return
         elif st == "error":
             path = self.now_path
-            be.log(f"TV reported an error for {Path(path).name if path else '?'} at {self.position:.0f}s")
+            be.log(f"TV reported an error for {be.display_name(path) if path else '?'} at {self.position:.0f}s")
             dev = self.current_device()
             retried = self.__dict__.setdefault("hls_retried", set())
             if (self.stream and not self.stream.get("hls") and dev is not None and dev.id not in retried
@@ -3728,7 +3819,7 @@ class MainWindow(QWidget):
                 return
             self.stop(keep_header=True)
             QMessageBox.warning(self, APP_NAME,
-                                f"The TV couldn't play {Path(path).name if path else 'this video'}.\n\n"
+                                f"The TV couldn't play {be.display_name(path) if path else 'this video'}.\n\n"
                                 "Open the settings (gear button) and tick Force Conversion, or turn off "
                                 "H.265 Native Playback, then play it again.")
             return
@@ -3788,7 +3879,7 @@ class MainWindow(QWidget):
             return
         self.live_bar.hide()
         path = self.now_path or self.selected_path()
-        name = Path(path).name if path else APP_NAME
+        name = be.display_name(path) if path else APP_NAME
         fm = QFontMetrics(self.title.font())
         self.title.setText(fm.elidedText(name, Qt.ElideRight, max(80, self.header.width() - 24)))
         if time.time() < self.message_until and status is None:
@@ -4034,10 +4125,12 @@ class MainWindow(QWidget):
                 sock.write(b"ok\n")
                 sock.flush()
                 files = [f for f in (msg.get("files") or []) if isinstance(f, str)]
+                titles = msg.get("titles") if isinstance(msg.get("titles"), dict) else {}
+                titles = {k: v for k, v in titles.items() if be.is_link(k) and isinstance(v, str) and v.strip()}
                 be.log("second start: the open window came forward" + (f", {len(files)} item(s) added" if files else ""))
                 self.bring_forward()
                 if files:
-                    self.add_paths(files)
+                    self.add_paths(files, titles=titles)
 
             sock.readyRead.connect(read)
             sock.disconnected.connect(sock.deleteLater)
@@ -4153,10 +4246,26 @@ def instance_name(state_path):
     return "VideoCaster-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
 
 
-def hand_over(name, files):
+def handover_items(files):
+    """What a second start passes on: files as full paths, links as they are, and what playlist
+    files hold read here (Stremio deletes its playlist file soon after). ([items], {link: name})."""
+    out, titles = [], {}
+    for f in files:
+        if be.is_link(f):
+            out.append(f)
+        elif Path(f).suffix.lower() in be.PLAYLIST_EXTS:
+            items, found = collect_items([f])
+            out += items
+            titles.update(found)
+        else:
+            out.append(os.path.abspath(f))
+    return out, titles
+
+
+def hand_over(name, files, titles=None):
     """Is Video Caster already open with these settings? Then ask it to come forward and add
-    `files`. True when it answered: this start then ends. A window that doesn't answer within a
-    few seconds (busy, or closing) doesn't stop this one."""
+    `files` (see handover_items). True when it answered: this start then ends. A window that
+    doesn't answer within a few seconds (busy, or closing) doesn't stop this one."""
     sock = QLocalSocket()
     sock.connectToServer(name)
     if not sock.waitForConnected(1000):
@@ -4167,7 +4276,7 @@ def hand_over(name, files):
             ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
         except Exception:
             pass
-    msg = {"files": [os.path.abspath(f) for f in files]}
+    msg = {"files": list(files), "titles": titles or {}}
     sock.write(json.dumps(msg).encode("utf-8") + b"\n")
     if not sock.waitForBytesWritten(2000):
         return False
@@ -4191,8 +4300,9 @@ def claim_one_window(name, files):
     A Windows lock (a named mutex) decides, so two starts at the same moment can't both open. A copy
     that's closing (or just starting) still holds it: wait until it has saved and gone, or answers."""
     global _ONE_WINDOW
+    files, titles = handover_items(files)
     if sys.platform != "win32":
-        return not hand_over(name, files)
+        return not hand_over(name, files, titles)
     try:
         import ctypes
         k32 = ctypes.windll.kernel32
@@ -4209,7 +4319,7 @@ def claim_one_window(name, files):
     while True:
         if k32.WaitForSingleObject(handle, 0) in (0, 0x80):  # ours now (or its holder ended without letting go)
             return True
-        if hand_over(name, files):
+        if hand_over(name, files, titles):
             return False
         if time.monotonic() > deadline:  # the open copy doesn't answer (hangs): don't leave the user without one
             be.log("one window: the open copy doesn't answer - starting another one")

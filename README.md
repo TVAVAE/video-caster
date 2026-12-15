@@ -5,7 +5,8 @@
 # Video Caster
 
 Play the videos on your Windows PC on your TV - a Chromecast, a TV with Chromecast built-in,
-Google TV or an Apple TV. Drop videos on the window, pick the TV, press play.
+Google TV or an Apple TV. Drop videos on the window (or paste a video link), pick the TV, press
+play.
 
 **Windows download:** [Installer](https://github.com/TVAVAE/video-caster/releases/latest/download/VideoCaster-Setup.exe)
 ([all releases](https://github.com/TVAVAE/video-caster/releases)). The installer includes Python,
@@ -21,12 +22,18 @@ screen on the TV, with its sound.
   <img src="docs/window.png" alt="Video Caster's window: a series episode playing on Living Room TV (shown in the header with a green dot), with the 'Skipping intro' countdown and the next episode suggested under the playlist" width="490">
 </p>
 
-## What's new in 0.3.10
+## What's new in 0.4.0
 
-- **One window**: starting Video Caster while it's already open brings the open window forward
-  (videos you started it with are added there) instead of opening a second copy. Two copies saved
-  over each other's playlists, watch progress and settings - and the update check's result.
+- **Play a link**: paste a video link (Ctrl+V), drag one from the browser or choose *Add a
+  link...* - a video on the web, a NAS or media server, an HLS stream or a live channel. It gets
+  the same treatment as a file: converted when the TV can't play it, Dolby passthrough, skipping
+  with the TV remote.
+- **From Stremio**: choose *M3U Playlist* as Stremio's external player and open its playlist files
+  with Video Caster (the installer adds it to *Open with* for `.m3u` / `.m3u8`). See
+  [Play a link](#play-a-link).
 
+0.3.10: **one window** - starting Video Caster while it's already open brings the open window
+forward (videos you started it with are added there) instead of opening a second copy.
 0.3.9: the check for a new version runs only when Video Caster opens - no timer; *Later* hides
 the update bar until the next opening. 0.3.8: a check for a new version every time Video Caster opens (before, at most once a day).
 0.3.7: **Video Caster starts again after an update** (after updating itself it could fail with
@@ -38,7 +45,7 @@ open.
 of *Second display* off after casting and whenever Windows switches it on by itself (untick
 *Second display: off when it's not cast* to keep it on), and offers to switch the virtual display
 back on if it's off in Device Manager. 0.3.5: the update check works (in 0.3.3 and 0.3.4 it
-could fail with a certificate error: install 0.3.10 by hand once if you have one of those).
+could fail with a certificate error: install 0.4.0 by hand once if you have one of those).
 
 Earlier: 0.3.4 keeps the PC awake while something is on the TV, and the media keys control the
 TV; 0.3.3 updates itself; 0.3.2 can install the virtual display in Setup; 0.3.1 brought the share panel, the live
@@ -89,6 +96,12 @@ bar, the TV in the header and the empty-playlist cards; 0.3.0 *Use the TV as a s
 - **Skip intros**: a series' opening titles are found by comparing the sound of two episodes in
   the same folder; when they start, a 5-second countdown skips them.
 - Pause with the TV remote during a countdown to cancel it. Both can be switched off.
+
+**Links**
+- **Play a link**: paste a video link (Ctrl+V), drag one from the browser, or choose *Add a
+  link...*: a video on the web, a NAS or media server, or a stream from Stremio. It gets the same
+  treatment as a file - converted when the TV can't play it, Dolby passthrough, your TV remote -
+  and live streams play too (see [Play a link](#play-a-link)).
 
 **Your screen**
 - **Cast your screen**: the screen button shows your whole PC screen (mouse pointer included)
@@ -197,8 +210,8 @@ networks** - the TV fetches the video from a small web server in the app.
    TV's name, with a green dot while it's connected (the TV shows a picture to confirm it).
    Click it for volume, mute, *Disconnect* and *Speed Test*, or to pick another TV.
 2. **Drag videos or folders** onto the window, or right-click the playlist: *Add videos...*,
-   *Add a folder...*. Make more playlists with *New Playlist*. An empty playlist shows what
-   you can put on the TV:
+   *Add a folder...*, *Add a link...*. A copied video link goes in with **Ctrl+V**. Make more
+   playlists with *New Playlist*. An empty playlist shows what you can put on the TV:
 
 <p align="center">
   <img src="docs/home.png" alt="An empty playlist: What would you like on the TV? Play videos, Mirror my screen, Second display" width="490">
@@ -223,6 +236,31 @@ and why. Every option has a **?** with an explanation. A few worth knowing:
 | *Up next at the credits* / *Skip intros* | Switch the series countdowns on or off. |
 
 The settings are kept per PC: they apply to whichever TV you cast to.
+
+### Play a link
+
+A video doesn't have to be on this PC: **paste its link** (Ctrl+V) into the window, **drag** it
+from the browser, or right-click the playlist and choose **Add a link...**. Links start with
+`http://` or `https://` - a video file on the web, on a NAS or a media server, or an HLS stream
+(`.m3u8`). The video goes from the link through this PC to the TV, so links only this PC can
+reach work too.
+
+- **From Stremio**: in Stremio's player settings, choose **M3U Playlist** as the external player.
+  Stremio then gives you a small playlist file when you play something. The installer adds Video
+  Caster to *Open with* for those files (`.m3u`, `.m3u8`): the first time, choose *Open with* >
+  *Video Caster* and tick *Always*. The stream joins the playlist - with its name, if Stremio
+  gives one - and the window comes forward. Stremio must stay open while it plays.
+- **Playlist files** (`.m3u`, `.m3u8`) can also be dropped on the window or picked with
+  *Add videos...*: the links and files in them are added.
+- MP4 links the TV can play go to it as they are; anything else is converted while it plays,
+  as for files - with the full-quality copy in the background once it's playing, so the TV
+  remote can skip anywhere (for a link, that copy fetches the video a second time).
+- **Live streams** (no end) play as a live stream: no skipping.
+- For links, Video Caster doesn't read ahead: no preview pictures, no *Possible Next*, *Up next*
+  or *Skip intros*. *Find subtitles online* searches by the video's name. Subtitles inside the
+  video are listed with *(downloads the video first)*: choosing one reads the whole video first.
+- Paid streaming services (Netflix, VTM GO, VRT MAX, Streamz, ...) protect their videos, so their
+  links can't be played here: use their own cast button or app on the TV.
 
 ### Cast your screen
 
@@ -294,10 +332,11 @@ and, on a Chromecast or Google TV, a fraction of a second behind.
 | Enter | Play the selected video |
 | Delete | Remove from the playlist |
 | Ctrl+O | Add videos |
+| Ctrl+V | Add copied video links (or video files copied in Explorer) |
 | Media keys | While something is on the TV, also when Video Caster isn't the active window: play/pause, next video, previous = back 10 s, stop (also ends sharing the screen) |
 
 Right-click a video in the playlist for more: play from the beginning, mark as (not) watched,
-find subtitles online, show in Explorer.
+find subtitles online, show in Explorer (*Copy link* for a link).
 
 ## Online subtitles
 
@@ -330,7 +369,8 @@ Everything stays on your own network: the app talks only to your TVs (a cast scr
 to the TV you picked, and only while it's on). Only when you use the
 online subtitle search, the video's file name, size and fingerprint (OpenSubtitles' file hash)
 are sent to Stremio's subtitle service (`strem.io`) - and to OpenSubtitles.com if you added
-your own API key.
+your own API key. When you play a link, the app fetches that video from the link's own server
+and passes it on to the TV; nothing else is sent there.
 
 Every time it opens (and only then) the app asks GitHub
 (`api.github.com`) for the newest Video Caster release - only that question, nothing about you
